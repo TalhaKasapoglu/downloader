@@ -18,6 +18,7 @@
         commonInputs = [
           pkgs.python3
           pkgs.python3Packages.yt-dlp
+          pkgs.python3Packages.mutagen
           pkgs.ffmpeg
           pkgs.atomicparsley
           pkgs.python3Packages.pillow

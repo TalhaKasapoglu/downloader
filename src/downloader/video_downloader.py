@@ -36,11 +36,6 @@ class VideoDownloader(BaseDownloader):
             'sleep_interval_requests': 1,
             'extractor_retries': 5,
             'retry_sleep': 5,
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['web', 'web_safari', 'android'],
-                },
-            },
             'postprocessors': [
                 {'key': 'FFmpegMetadata', 'add_chapters': True},
             ],

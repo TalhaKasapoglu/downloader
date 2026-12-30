@@ -1,12 +1,124 @@
 import os
+import re
 import uuid
 import glob
-import base64
-import struct
 import subprocess
 import yt_dlp
+from mutagen.oggopus import OggOpus
+from mutagen.oggvorbis import OggVorbis
+from yt_dlp.postprocessor import get_postprocessor
+from yt_dlp.postprocessor.common import PostProcessor
+from yt_dlp.utils import PostProcessingError
 from .base import BaseDownloader
 from .utils import find_cookies_file
+
+
+def _clean_tag_value(value):
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        value = ', '.join(str(v).strip() for v in value if v is not None and str(v).strip())
+    else:
+        value = str(value).strip()
+    value = value.replace('\0', '')
+    return value or None
+
+
+def _first_tag(info, *keys):
+    for key in keys:
+        value = _clean_tag_value(info.get(key))
+        if value:
+            return value
+    return None
+
+
+def _composer_tag(info):
+    """Prefer yt-dlp's composer fields; fall back to YouTube music credits in description."""
+    composer = _first_tag(info, 'composer', 'composers')
+    if composer:
+        return composer
+
+    description = info.get('description')
+    if not description:
+        return None
+    names = []
+    for line in description.splitlines():
+        match = re.match(
+            r'^\s*(?:composer(?:\s+lyricist|/lyricist)?|songwriter)\s*:\s*(.+?)\s*$',
+            line,
+            re.IGNORECASE,
+        )
+        if match:
+            name = match.group(1).strip()
+            if name and name not in names:
+                names.append(name)
+    return ', '.join(names) if names else None
+
+
+def _vorbis_date(info):
+    """Return an ISO-8601 date (YYYY-MM-DD or YYYY) for the Vorbis DATE tag."""
+    raw = info.get('release_date') or info.get('upload_date')
+    if raw is not None:
+        text = str(raw).strip()
+        digits = re.sub(r'\D', '', text)
+        if len(digits) == 8:
+            return f'{digits[:4]}-{digits[4:6]}-{digits[6:]}'
+        if re.fullmatch(r'\d{4}(-\d{2}-\d{2})?', text):
+            return text
+
+    year = re.sub(r'\D', '', _clean_tag_value(info.get('release_year')) or '')[:4]
+    if len(year) == 4:
+        return year
+    return None
+
+
+class VorbisMetadataPP(PostProcessor):
+    """Write clean Vorbis comments directly via mutagen for .opus/.ogg.
+
+    ffmpeg's Ogg muxer stores Vorbis comments on the audio stream and lets
+    pre-existing stream tags override format-level `-metadata` values, while also
+    merging `comment`/`purl`/`description` into duplicate `description` values.
+    mutagen rewrites only the Vorbis comment header without touching audio packets.
+    """
+
+    def run(self, info):
+        path = info['filepath']
+        ext = info.get('ext') or os.path.splitext(path)[1].lstrip('.').lower()
+        if ext not in ('opus', 'ogg'):
+            return [], info
+
+        artist = _first_tag(info, 'artist', 'artists', 'creator', 'creators', 'uploader')
+        album = _first_tag(info, 'album')
+        # Use canonical uppercase Vorbis keys on disk (mutagen preserves the key
+        # case given to it). Strict tag scanners such as Musicolet expect uppercase
+        # field names like ARTIST=..., even though Vorbis keys are case-insensitive.
+        tags = {
+            'TITLE': _first_tag(info, 'track', 'title'),
+            'ARTIST': artist,
+            'ALBUM': album,
+            'ALBUMARTIST': _first_tag(info, 'album_artist', 'album_artists') or (artist if album else None),
+            'TRACKNUMBER': _first_tag(info, 'track_number'),
+            'DISCNUMBER': _first_tag(info, 'disc_number'),
+            'COMPOSER': _composer_tag(info),
+            'GENRE': _first_tag(info, 'genre', 'genres'),
+            'DATE': _vorbis_date(info),
+            'COMMENT': _first_tag(info, 'webpage_url'),
+            'LANGUAGE': _first_tag(info, 'language'),
+        }
+
+        self.to_screen(f'Writing metadata to "{os.path.basename(path)}"')
+        try:
+            tags_file = OggOpus(path) if ext == 'opus' else OggVorbis(path)
+            tags_file.clear()
+            for key, value in tags.items():
+                if value:
+                    tags_file[key] = [value]
+            tags_file.save()
+        except Exception as err:
+            raise PostProcessingError(f'Unable to write Vorbis metadata: {err}') from err
+
+        return [], info
+
 
 class AudioDownloader(BaseDownloader):
     # Supported codecs with their file extensions and yt-dlp audio format names.
@@ -49,14 +161,18 @@ class AudioDownloader(BaseDownloader):
         bitrate = self.QUALITY_BITRATES.get(quality, self.QUALITY_BITRATES['best'])
         print(f"Downloading Audio ({codec.upper()}, {bitrate}kbps) from: {url} (ID: {file_uuid})")
 
+        # Opus and Ogg Vorbis use Vorbis comments; handle their tags and cover
+        # with mutagen-based post-processors after FFmpegExtractAudio.
+        is_vorbis = ext in ('opus', 'ogg')
         postprocessors = [
             {
                 'key': 'FFmpegExtractAudio',
                 'preferredcodec': ydl_format,
                 'preferredquality': bitrate,
             },
-            {'key': 'FFmpegMetadata', 'add_chapters': True},
         ]
+        if not is_vorbis:
+            postprocessors.append({'key': 'FFmpegMetadata', 'add_metadata': True, 'add_chapters': True})
 
         # FLAC and WAV are lossless, ignore bitrate
         if codec in ('flac', 'wav'):
@@ -66,17 +182,11 @@ class AudioDownloader(BaseDownloader):
             'format': 'bestaudio/best',
             'outtmpl': os.path.join(self.output_path, f'%(title)s-[{file_uuid}].%(ext)s'),
             'writethumbnail': True,
-            'add_metadata': True,
             'sleep_interval': 2,
             'max_sleep_interval': 5,
             'sleep_interval_requests': 1,
             'extractor_retries': 5,
             'retry_sleep': 5,
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['web', 'web_safari', 'android'],
-                },
-            },
             'postprocessors': postprocessors,
         }
 
@@ -89,11 +199,18 @@ class AudioDownloader(BaseDownloader):
         
         # No try/finally here, cleanup is manual
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            if is_vorbis:
+                # Order matters: extract audio -> clean Vorbis tags -> cover art.
+                # yt-dlp's EmbedThumbnail uses mutagen for .opus/.ogg, so it writes
+                # METADATA_BLOCK_PICTURE directly to disk (no ffmpeg remux and no
+                # command-line ARG_MAX limit for large covers).
+                ydl.add_post_processor(VorbisMetadataPP(ydl))
+                ydl.add_post_processor(get_postprocessor('EmbedThumbnail')(ydl, already_have_thumbnail=False))
             ydl.download([url])
-        
-        # Manually embed thumbnail using FFmpeg
-        self._embed_thumbnail_ffmpeg(file_uuid, ext=self._ext)
-            
+
+        if not is_vorbis:
+            self._embed_thumbnail_ffmpeg(file_uuid, ext=self._ext)
+
         return file_uuid
     
     def _embed_thumbnail_ffmpeg(self, file_uuid: str, ext: str = None):
@@ -121,12 +238,6 @@ class AudioDownloader(BaseDownloader):
 
         temp_output = audio_path + f".temp.{ext}"
 
-        # Ogg containers (.opus/.ogg) cannot store an attached JPEG stream, but
-        # they support the METADATA_BLOCK_PICTURE Vorbis comment instead.
-        if ext in ('opus', 'ogg'):
-            self._embed_ogg_cover(audio_path, thumb_path, ext)
-            return
-
         # FLAC/WAV have limited/unsupported thumbnail embedding
         if ext in ('flac', 'wav'):
             print(f"Thumbnail embedding skipped for {ext.upper()} format.")
@@ -149,66 +260,6 @@ class AudioDownloader(BaseDownloader):
             os.replace(temp_output, audio_path)
             print("Thumbnail embedded successfully.")
         except subprocess.CalledProcessError as e:
-            print(f"Failed to embed thumbnail: {e}")
-            if os.path.exists(temp_output):
-                os.remove(temp_output)
-
-    @staticmethod
-    def _picture_block_base64(thumb_path: str) -> str:
-        """Build a base64 FLAC picture block for METADATA_BLOCK_PICTURE.
-
-        Ogg/Opus cover art is stored as a Vorbis comment, not as an attached
-        picture stream. The comment value is a base64-encoded FLAC picture
-        metadata block (type 3 = front cover, image/jpeg).
-        """
-        dims = subprocess.check_output(
-            [
-                'ffprobe', '-v', 'error', '-select_streams', 'v:0',
-                '-show_entries', 'stream=width,height',
-                '-of', 'csv=p=0:s=x', thumb_path,
-            ],
-            text=True,
-        ).strip()
-        width, height = (int(v) for v in dims.split('x')[:2])
-
-        # WebP/PNG covers are converted to JPEG for maximum player support.
-        jpeg = subprocess.check_output(
-            [
-                'ffmpeg', '-v', 'error', '-i', thumb_path,
-                '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-',
-            ],
-            stderr=subprocess.PIPE,
-        )
-
-        be32 = lambda value: struct.pack('>I', value)
-        mime = b'image/jpeg'
-        block = (
-            be32(3)                  # picture type: front cover
-            + be32(len(mime)) + mime
-            + be32(0)                # empty description
-            + be32(width) + be32(height)
-            + be32(24)               # bits per pixel
-            + be32(0)                # number of colors (0 = unspecified)
-            + be32(len(jpeg)) + jpeg
-        )
-        return base64.b64encode(block).decode('ascii')
-
-    def _embed_ogg_cover(self, audio_path: str, thumb_path: str, ext: str):
-        """Embed cover art into .opus/.ogg via METADATA_BLOCK_PICTURE tag."""
-        temp_output = audio_path + f".temp.{ext}"
-        try:
-            picture = self._picture_block_base64(thumb_path)
-            cmd = [
-                'ffmpeg', '-y', '-loglevel', 'error',
-                '-i', audio_path,
-                '-c:a', 'copy',
-                '-metadata:s:a:0', f'METADATA_BLOCK_PICTURE={picture}',
-                temp_output,
-            ]
-            subprocess.run(cmd, check=True)
-            os.replace(temp_output, audio_path)
-            print("Thumbnail embedded successfully (METADATA_BLOCK_PICTURE).")
-        except (subprocess.CalledProcessError, OSError, ValueError) as e:
             print(f"Failed to embed thumbnail: {e}")
             if os.path.exists(temp_output):
                 os.remove(temp_output)
